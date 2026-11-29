@@ -34,6 +34,7 @@ from metatrain.utils.data import (
 from metatrain.utils.data.atomic_basis_helpers import (
     densify_atomic_basis_dataset_info,
     get_prepare_atomic_basis_targets_transform,
+    couple_and_densify_atomic_basis_dataset_info
 )
 from metatrain.utils.distributed.distributed_data_parallel import (
     DistributedDataParallel,
@@ -163,7 +164,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
     def setup(
         self, model_hypers: ModelHypers, dataset_info: DatasetInfo
     ) -> MetatrainModel[MetaMACE]:
-        dense_dataset_info = densify_atomic_basis_dataset_info(dataset_info)
+        dense_dataset_info = couple_and_densify_atomic_basis_dataset_info(dataset_info)
 
         from metatrain.utils.extenders import setup_extenders
 
@@ -367,6 +368,13 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                 nl_options=get_pair_target_neighborlist(model)
             )
         )
+        from metatrain.utils.data.matrix_helpers import get_atomic_basis
+        matrix_layouts = [
+            target_info.layout
+            for k, target_info in dataset_info.targets.items()
+            if "::matrix" in k
+        ]
+        atomic_basis = get_atomic_basis(matrix_layouts)
 
         atomic_baseline = self.hypers["atomic_baseline"]
         if isinstance(atomic_baseline, str):
@@ -616,7 +624,18 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                     use_per_property_scales=True,
                 )
 
-                train_loss_batch = loss_fn(predictions, targets, extra_data)
+                # NECESSARY WHEN COMPARING TARGETS DIRECTLY
+                # import metatensor.torch as mts
+                # for key in predictions.keys():
+                #     if train_targets[key].sample_kind == "atom_pair":
+                #         predictions[key] = mts.sort(predictions[key], axes=["samples"])
+                #         targets[key] = mts.sort(targets[key], axes=["samples"])
+
+                train_loss_batch = loss_fn(
+                    predictions,
+                    targets,
+                    {**extra_data, "atomic_basis": atomic_basis, "systems": systems},
+                )
 
                 if is_distributed:
                     # make sure all parameters contribute to the gradient calculation
@@ -734,7 +753,11 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                         use_per_property_scales=True,
                     )
 
-                    val_loss_batch = loss_fn(predictions, targets, extra_data)
+                    val_loss_batch = loss_fn(
+                        predictions,
+                        targets,
+                        {**extra_data, "atomic_basis": atomic_basis, "systems": systems},
+                    )
 
                     if is_distributed:
                         # sum the loss over all processes

@@ -15,6 +15,18 @@ from ..data.dataset import CollateTransform
 from ..data.match_tmaps import match_layout
 from ..evaluate_model import evaluate_model
 
+from featomic.torch.clebsch_gordan._coefficients import (
+    calculate_cg_coefficients,
+)
+
+cg_coeffs = calculate_cg_coefficients(
+    8,
+    cg_backend="python-dense",
+    arrays_backend="torch",
+    dtype=torch.float64,
+    device="cpu",
+)
+
 
 def remove_additive(
     systems: List[System],
@@ -63,6 +75,7 @@ def remove_additive(
                 targets[target_key],
                 target_info_dict[target_key].layout,
                 systems,
+                cg_coeffs=cg_coeffs
             )
 
             # If they still don't match, raise an error

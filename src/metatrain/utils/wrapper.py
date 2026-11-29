@@ -15,6 +15,10 @@ from metatomic.torch import (
 )
 from typing_extensions import TypeVar
 
+from featomic.torch.clebsch_gordan._coefficients import (
+    calculate_cg_coefficients,
+)
+
 # from metatrain.scaler import Scaler
 from metatrain.utils.abc import ModelInterface
 from metatrain.utils.data import DatasetInfo, TargetInfo
@@ -23,7 +27,6 @@ from metatrain.utils.data.target_info import DEPRECATED_METATOMIC_OUTPUT_NAMES
 from metatrain.utils.dtype import dtype_to_str
 from metatrain.utils.extenders.abc import ExtenderInterface
 from metatrain.utils.metadata import merge_metadata
-
 
 CoreModelClass = TypeVar("CoreModelClass", bound=ModelInterface)
 ScalerClass = TypeVar("ScalerClass", default=None, bound=Optional[ModelInterface])
@@ -55,6 +58,14 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
         # Compute transformations needed at evaluation time.
         self._eval_transforms = self._get_eval_transforms()
         self._extenders_was_None = extenders is None
+
+        self.cg_coeffs = calculate_cg_coefficients(
+            8,
+            cg_backend="python-dense",
+            arrays_backend="torch",
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
 
     def _get_eval_transforms(self) -> dict[str, list[str]]:
         """Finds out which targets need to be transformed at evaluation time to
@@ -184,6 +195,7 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
                                     k
                                 ].layout,
                                 systems=systems,
+                                cg_coeffs=self.cg_coeffs,
                             )
 
                     return_dict = self.scaler.apply_scales(
@@ -206,6 +218,7 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
                                     k
                                 ].layout,
                                 systems=systems,
+                                cg_coeffs=self.cg_coeffs,
                             )
 
                     additive_supported_outputs = additive_model.supported_outputs()
@@ -263,6 +276,7 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
                             self.dataset_info.targets[k].layout,
                             target_info_layout=self.dataset_info.targets[k].layout,
                             systems=systems,
+                            cg_coeffs=self.cg_coeffs,
                         )
 
         return return_dict
@@ -285,7 +299,7 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
             extra_data=self.core.dataset_info.extra_data,
         )
 
-    def requested_inputs(self) -> Dict[str, ModelOutput]:
+    def requested_inputs(self, **kwargs) -> Dict[str, ModelOutput]:
         requested_inputs = {}
 
         def _add_model_requested_inputs(model: ModelInterface) -> None:
@@ -445,6 +459,9 @@ class MetatrainModel(torch.nn.Module, Generic[CoreModelClass, ScalerClass]):
         )
 
         return AtomisticModel(to_export.eval(), exported_metadata, capabilities)
+
+    def capabilities(self) -> ModelCapabilities:
+        return self.export().capabilities()
 
     def get_checkpoint(
         self, best_model_state_dict: Optional[dict[str, Any]] = None

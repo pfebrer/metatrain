@@ -92,6 +92,34 @@ def match_layout(
         elif not is_single_dir_tmap1 and is_single_dir_tmap2:
             tmap1 = get_single_direction_edges(tmap1)
 
+    # Check that both tensormaps are either spherical or not.
+    # If they are spherical, check if they are coupled or uncoupled
+    # and modify tmap1 to match tmap2.
+    tmap1_is_spherical = (
+        "o3_lambda" in tmap1.keys.names or "o3_lambda_1" in tmap1.keys.names
+    )
+    tmap2_is_spherical = (
+        "o3_lambda" in tmap2.keys.names or "o3_lambda_1" in tmap2.keys.names
+    )
+    if tmap1_is_spherical != tmap2_is_spherical:
+        raise ValueError(
+            f"Cannot match layout of {tmap1} and {tmap2}: one is a spherical "
+            "TensorMap and the other is not."
+        )
+    elif tmap1_is_spherical:
+        tmap1_is_uncoupled = "o3_lambda_1" in tmap1.keys.names
+        tmap2_is_uncoupled = "o3_lambda_1" in tmap2.keys.names
+        if tmap1_is_uncoupled != tmap2_is_uncoupled:
+            if cg_coeffs is None:
+                raise ValueError(
+                    "Cannot couple or uncouple spherical tensor blocks without "
+                    "Clebsch-Gordan coefficients."
+                )
+            if tmap1_is_uncoupled:
+                tmap1 = couple_tensor_blocks(tmap1, cg_coeffs)
+            else:
+                tmap1 = uncouple_tensor_blocks(tmap1, cg_coeffs)
+
     # Check whether the two tensormaps are dense or sparse in atom types,
     # and possibly convert tmap1 to match tmap2.
     if not tmap1_isdense and tmap2_isdense:
@@ -133,32 +161,6 @@ def match_layout(
             target_info_layout,
         )
 
-    # Check that both tensormaps are either spherical or not.
-    # If they are spherical, check if they are coupled or uncoupled
-    # and modify tmap1 to match tmap2.
-    tmap1_is_spherical = (
-        "o3_lambda" in tmap1.keys.names or "o3_lambda_1" in tmap1.keys.names
-    )
-    tmap2_is_spherical = (
-        "o3_lambda" in tmap2.keys.names or "o3_lambda_1" in tmap2.keys.names
-    )
-    if tmap1_is_spherical != tmap2_is_spherical:
-        raise ValueError(
-            f"Cannot match layout of {tmap1} and {tmap2}: one is a spherical "
-            "TensorMap and the other is not."
-        )
-    elif tmap1_is_spherical:
-        tmap1_is_uncoupled = "o3_lambda_1" in tmap1.keys.names
-        tmap2_is_uncoupled = "o3_lambda_1" in tmap2.keys.names
-        if tmap1_is_uncoupled != tmap2_is_uncoupled:
-            if cg_coeffs is None:
-                raise ValueError(
-                    "Cannot couple or uncouple spherical tensor blocks without "
-                    "Clebsch-Gordan coefficients."
-                )
-            if tmap1_is_uncoupled:
-                tmap1 = couple_tensor_blocks(tmap1, cg_coeffs)
-            else:
-                tmap1 = uncouple_tensor_blocks(tmap1, cg_coeffs)
+    
 
     return tmap1

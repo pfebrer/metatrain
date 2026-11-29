@@ -93,7 +93,18 @@ class Graph2Mat(ExtenderInterface[Hypers]):
                 layout
             )
             edge_irreps = target_info_to_e3nn_irreps(target)
-            edge_message_irreps = self.hypers["edge_message_irreps"] or edge_irreps
+
+            if self.hypers["edge_message_irreps"] is not None:
+                edge_message_irreps = self.hypers["edge_message_irreps"]
+            else:
+                max_node_irrep_count = max(
+                    [ir.mul for ir in o3.Irreps(node_irreps)]
+                )
+                edge_message_irreps = ""
+                for ir in edge_irreps:
+                    edge_message_irreps += f"{max_node_irrep_count}x{str(ir).split('x')[1]}+"
+                edge_message_irreps = edge_message_irreps[:-1]
+
             operations.append(
                 MACEEdgeState(
                     irreps={
@@ -233,6 +244,7 @@ class Graph2Mat(ExtenderInterface[Hypers]):
                 "dataset_info": self.dataset_info,
             },
             "model_state_dict": state_dict,
+            "best_model_state_dict": best_state_dict,
         }
 
     @classmethod
@@ -256,5 +268,10 @@ class Graph2Mat(ExtenderInterface[Hypers]):
             dataset_info=checkpoint["extender_data"]["dataset_info"],
         )
 
-        extender.load_state_dict(checkpoint["model_state_dict"])
+        if context in ("export", "finetune"):
+            model_state_dict = checkpoint["best_model_state_dict"] or checkpoint["model_state_dict"]
+        else:
+            model_state_dict = checkpoint["model_state_dict"]
+
+        extender.load_state_dict(model_state_dict)
         return extender

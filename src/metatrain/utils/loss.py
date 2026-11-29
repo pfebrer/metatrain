@@ -1025,6 +1025,146 @@ class TensorMapEmpiricalCRPSLoss(TensorMapEnsembleLoss):
 
         return self.torch_loss(torch.cat(y_ensemble_blocks), torch.cat(y_target_blocks))
 
+class ContractionLoss(LossInterface):
+    """
+    Loss that optimizes contraction coefficients to a minimal basis.
+
+    :param name: key in the predictions/targets dict.
+    :param gradient: optional gradient field name.
+    :param weight: dummy here; real weighting in ScheduledLoss.
+    :param reduction: reduction mode for torch loss.
+    :param loss_fn: pre-instantiated torch.nn loss (e.g. MSELoss).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        gradient: Optional[str],
+        weight: float,
+        reduction: str,
+        overlap_weight: float = 1e-7,
+    ):
+        super().__init__(name, gradient, weight, reduction)
+        self.overlap_weight = overlap_weight
+
+    @staticmethod
+    def get_contraction_indices(types, atomic_basis) -> torch.Tensor:
+        """
+        For a given system, get the indices to retrieve from the current
+        basis to get a minimal basis.
+
+        :param types: Atomic types of the system.
+        :param basis_table: The basis table containing the basis information.
+        :return: A tensor of contraction indices.
+        """
+        contraction_indices = []
+
+        i = 0
+        for atom_type in types:
+            atom_basis = atomic_basis[atom_type.item()]
+            for ell, n in atom_basis:
+                if n == 0:
+                    if atom_type <= 2 and ell < 1:
+                        contraction_indices.extend(list(range(i, i + 2*ell + 1)))
+                    elif atom_type > 2 and ell < 2:
+                        contraction_indices.extend(list(range(i, i + 2*ell + 1)))
+                i += (2 * ell + 1)
+
+        contraction_indices = torch.tensor(contraction_indices, device=types.device)
+        return contraction_indices
+
+    def compute(
+        self,
+        predictions: Dict[str, TensorMap],
+        targets: Dict[str, TensorMap],
+        extra_data: Optional[Any] = None,
+    ) -> torch.Tensor:
+        """
+        Compute the contraction loss.
+
+        :param predictions: mapping of names to :py:class:`TensorMap`.
+        :param targets: mapping of names to :py:class:`TensorMap`.
+        :param extra_data: ignored for unmasked losses.
+        :return: scalar torch.Tensor loss.
+        """
+        from metatrain.utils.data.matrix_helpers import blocks_to_matrix
+
+        # from metatrain.experimental.graph2mat.utils.dataset import (
+        #     system_to_config,
+        # )
+
+        # Get the names of the targets
+        node_target = self.target
+        matrix_name = node_target.replace("mtt::matrix_nodes::", "")
+        edge_target = f"mtt::matrix_edges::{matrix_name}"
+
+        # Get the processor for this matrix from the graph2mat model
+        atomic_basis = extra_data["atomic_basis"]
+        systems = extra_data["systems"]
+
+        system_ids = extra_data["mtt::aux::system_index"].block().values.ravel().to(torch.int64)
+
+        Cs = blocks_to_matrix([predictions[node_target], predictions[edge_target]], systems, atomic_basis)
+        mat_targets = blocks_to_matrix([targets[node_target], targets[edge_target]], systems, atomic_basis, system_ids=system_ids)
+
+        overlap_targets = blocks_to_matrix(
+            [extra_data[node_target.replace(matrix_name, "overlap")], extra_data[edge_target.replace(matrix_name, "overlap")]],
+            systems, atomic_basis, system_ids=system_ids
+        )
+
+        loss = torch.zeros((), dtype=torch.float, device=predictions[node_target].device)
+        # Loop over matrices
+        for i, ((C_shifts, C), (target_shifts, target), (overlap_shifts, overlap)) in enumerate(zip(Cs, mat_targets, overlap_targets)):
+
+            # Get the first supercell (0,0,0)
+            C = C[0]
+            target = target[0]
+            S = overlap[0]
+
+            # For this system, get the indices to contract the basis to a minimal basis
+            contraction_indices = self.get_contraction_indices(systems[i].types, atomic_basis)
+
+            # Get the first supercell (0,0,0) and contract the basis to a minimal basis
+            C = C[:, contraction_indices]
+
+            # Compute roundtrip transformation (contract and uncontract)
+            contracted_S = C.T @ S @ C
+            reconstructed_target = C @ torch.linalg.inv(contracted_S) @ C.T @ S @ target
+
+            cont_overlap_error = contracted_S - torch.eye(contracted_S.shape[0], device=contracted_S.device)
+            loss = loss + ((reconstructed_target - target) ** 2).mean() + (cont_overlap_error ** 4).mean() * self.overlap_weight
+
+        return loss
+
+class SkipLoss(BaseTensorMapLoss):
+    """
+    Skip loss on :py:class:`TensorMap` entries.
+
+    :param name: key in the predictions/targets dict.
+    :param gradient: optional gradient field name.
+    :param weight: weight of the loss contribution in the final aggregation.
+    :param reduction: reduction mode for torch loss.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        gradient: Optional[str],
+        weight: float,
+        reduction: str,
+    ):
+        
+        def skip_loss(predictions, targets):
+            return (predictions * 0.0).sum()
+ 
+        super().__init__(
+            name,
+            gradient,
+            weight,
+            reduction,
+            loss_fn=skip_loss,
+        )
+
 
 # --- aggregator -----------------------------------------------------------------------
 
@@ -1196,6 +1336,8 @@ class LossType(Enum):
     GAUSSIAN_NLL = ("gaussian_nll_ensemble", TensorMapGaussianNLLLoss)
     GAUSSIAN_CRPS = ("gaussian_crps_ensemble", TensorMapGaussianCRPSLoss)
     EMPIRICAL_CRPS = ("empirical_crps_ensemble", TensorMapEmpiricalCRPSLoss)
+    CONTRACTION = ("contraction", ContractionLoss)
+    SKIP = ("skip", SkipLoss)
 
     def __init__(self, key: str, cls: Type[LossInterface]) -> None:
         self._key = key

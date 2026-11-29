@@ -9,6 +9,11 @@ from ..data import DatasetInfo
 from .atom_pair_helpers import get_pair_sample_labels
 from .dataset import CollateTransform
 from .target_info import TargetInfo
+from .spherical_helpers import couple_tensor_blocks
+
+from featomic.torch.clebsch_gordan._coefficients import (
+    calculate_cg_coefficients,
+)
 
 
 # ===== General utilities
@@ -759,6 +764,7 @@ def get_prepare_atomic_basis_targets_transform(
         systems, targets and extra data with prepared atomic basis targets.
     """
     to_densify = []
+    to_couple = []
     for name, post_info in post_dataset_info.targets.items():
         if name not in pre_dataset_info.targets:
             continue
@@ -777,6 +783,12 @@ def get_prepare_atomic_basis_targets_transform(
                 " transform, but it is asked to be an atomic basis target after "
                 " the transform. This is not supported yet."
             )
+
+        if (
+            "o3_lambda_1" in pre_dataset_info.targets[name].layout.keys.names
+            and not "o3_lambda_1" in post_info.layout.keys.names
+        ):
+            to_couple.append(name)
 
     extra_to_densify = []
     for name, post_info in post_dataset_info.extra_data.items():
@@ -797,6 +809,14 @@ def get_prepare_atomic_basis_targets_transform(
                 " transform, but it is asked to be an atomic basis target after "
                 " the transform. This is not supported yet."
             )
+
+    cg_coeffs = calculate_cg_coefficients(
+        8,
+        cg_backend="python-dense",
+        arrays_backend="torch",
+        dtype=torch.float64,
+        device="cpu",
+    )
 
     def transform(
         systems: List[System],
@@ -835,6 +855,12 @@ def get_prepare_atomic_basis_targets_transform(
                     pre_dataset_info.targets[name].layout,
                     nl_options,
                     fill_value=torch.nan,
+                )
+
+            if name in to_couple:
+                targets[name] = couple_tensor_blocks(
+                    tmap=targets[name],
+                    cg_coeffs=cg_coeffs,
                 )
 
         for name, tensor in extra.items():
@@ -942,6 +968,49 @@ def densify_atomic_basis_dataset_info(dataset_info: DatasetInfo) -> DatasetInfo:
                     unit=target_info.unit,
                     layout=densify_atomic_basis_target(
                         target_info.layout, target_info.layout
+                    ),
+                    description=target_info.description,
+                )
+                if target_info.is_atomic_basis
+                else target_info
+            )
+            for target_name, target_info in dataset_info.targets.items()
+        },
+    )
+
+
+def couple_and_densify_atomic_basis_dataset_info(dataset_info: DatasetInfo) -> DatasetInfo:
+    """
+    Couple and densify the atomic basis target layouts in the TargetInfos of the input
+    ``dataset_info`` by moving any "atom_type" key dimensions to the samples.
+
+    :param dataset_info: the input DatasetInfo with TargetInfos containing atomic basis
+        targets to couple and densify.
+    :return: a new DatasetInfo with the same information as the input, but with the
+        atomic basis targets coupled and densified.
+    """
+
+    cg_coeffs = calculate_cg_coefficients(
+        8,
+        cg_backend="python-dense",
+        arrays_backend="torch",
+        dtype=torch.float32,
+        device="cpu",
+    )
+
+    return DatasetInfo(
+        length_unit=dataset_info.length_unit,
+        atomic_types=dataset_info.atomic_types,
+        targets={
+            target_name: (
+                TargetInfo(
+                    quantity=target_info.quantity,
+                    unit=target_info.unit,
+                    layout=couple_tensor_blocks(
+                        tmap = densify_atomic_basis_target(
+                            target_info.layout, target_info.layout
+                        ),
+                        cg_coeffs=cg_coeffs
                     ),
                     description=target_info.description,
                 )
