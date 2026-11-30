@@ -214,7 +214,7 @@ class Graph2Mat(ExtenderInterface[Hypers]):
                 n_samples = node_states.block(0).samples.values.shape[0]
                 values = torch.concat(
                     [
-                        block.values.reshape(n_samples, -1)
+                        block.values.transpose(1,2).reshape(n_samples, -1)
                         for block in node_states.blocks()
                     ],
                     dim=1,
