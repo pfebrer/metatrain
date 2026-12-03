@@ -206,7 +206,9 @@ def test_blocks_to_matrix(form, both_directions):
     expected, onsite, pairs = _expected(systems)
     tensors = _targets(systems, onsite, pairs, both_directions, form)
     if form != "dense":
-        assert get_atomic_basis(tensors) == BASIS
+        basis, basis2 = get_atomic_basis(tensors)
+        assert basis == basis2
+        assert basis == BASIS
     _check(blocks_to_matrix(tensors, systems, BASIS), expected)
 
 
@@ -285,7 +287,8 @@ def test_bloch_sum():
     torch.testing.assert_close(h[0].real, matrices.sum(0))
 
 
-def test_scfbench_hamiltonian():
+@pytest.mark.parametrize("shape", ["square", "rectangular"])
+def test_scfbench_hamiltonian(shape):
     """the edge Hamiltonian of the scfbench resource: symmetric, and the same from
     one direction of the pairs, from both, and uncoupled."""
     dataset = DiskDataset(RESOURCES_PATH / "scfbench_2_bidirectional_edges.zip")
@@ -299,15 +302,45 @@ def test_scfbench_hamiltonian():
         Labels(tensor.keys.names, tensor.keys.values[keep]),
         [tensor.block(i).copy(deep=False) for i in keep],
     )
-    systems = [s["system"] for s in samples]
-    basis = get_atomic_basis(tensor)
-    out = blocks_to_matrix(tensor, systems, basis)
-    for (shifts, matrices), system in zip(out, systems, strict=True):
-        n = sum(sum(2 * ell + 1 for ell, _ in basis[int(z)]) for z in system.types)
-        assert shifts.tolist() == [[0, 0, 0]] and matrices.shape == (1, n, n)
-        torch.testing.assert_close(matrices[0], matrices[0].T, rtol=0, atol=1e-6)
 
-    single = blocks_to_matrix(get_single_direction_edges(tensor), systems, basis)
+    if shape == "rectangular":
+        # Make the matrix rectangular by removing all the values with n_2 != 0
+        # (i.e. the columns basis only has one orbital of each type)
+        new_blocks = []
+        for block in tensor.blocks():
+            # Remove values where the n2 property is not 0
+            mask = block.properties["n_2"] == 0
+            new_blocks.append(
+                TensorBlock(
+                    values=block.values[:, :, mask],
+                    samples=block.samples,
+                    components=block.components,
+                    properties=Labels(block.properties.names, block.properties.values[mask]),
+                )
+            )
+    
+        tensor = TensorMap(
+            Labels(tensor.keys.names, tensor.keys.values),
+            new_blocks,
+        )
+
+    systems = [s["system"] for s in samples]
+    basis, basis2 = get_atomic_basis(tensor)
+
+    if shape == "square":
+        assert basis == basis2
+    else:
+        assert basis != basis2
+
+    out = blocks_to_matrix(tensor, systems, [basis, basis2])
+    for (shifts, matrices), system in zip(out, systems, strict=True):
+        nrows = sum(sum(2 * ell + 1 for ell, _ in basis[int(z)]) for z in system.types)
+        ncols = sum(sum(2 * ell + 1 for ell, _ in basis2[int(z)]) for z in system.types)
+        assert shifts.tolist() == [[0, 0, 0]] and matrices.shape == (1, nrows, ncols)
+        if shape == "square":
+            torch.testing.assert_close(matrices[0], matrices[0].T, rtol=0, atol=1e-6)
+
+    single = blocks_to_matrix(get_single_direction_edges(tensor), systems, [basis, basis2])
     cg = calculate_cg_coefficients(
         4,
         cg_backend="python-dense",
@@ -315,9 +348,10 @@ def test_scfbench_hamiltonian():
         dtype=torch.float64,
         device=torch.device("cpu"),
     )
-    uncoupled = blocks_to_matrix(uncouple_tensor_blocks(tensor, cg), systems, basis)
+    uncoupled = blocks_to_matrix(uncouple_tensor_blocks(tensor, cg), systems, [basis, basis2])
     for (_, m), (_, m_single), (_, m_uncoupled) in zip(
         out, single, uncoupled, strict=True
     ):
-        torch.testing.assert_close(m_single, m, rtol=0, atol=1e-6)
+        if shape == "square":
+            torch.testing.assert_close(m_single, m, rtol=0, atol=1e-6)
         torch.testing.assert_close(m_uncoupled, m, rtol=0, atol=1e-12)

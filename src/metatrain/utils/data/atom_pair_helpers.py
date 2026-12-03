@@ -488,7 +488,7 @@ def get_pair_target_neighborlist(
         if len(req_nls) > 1:
             raise ValueError(
                 "Model has multiple requested neighbor lists, can't determine which"
-                "one to use for atom_pair targets."
+                " one to use for atom_pair targets."
             )
         return req_nls[0]
     else:
@@ -499,15 +499,17 @@ def get_pair_target_neighborlist(
                 for out in hook.supported_outputs().values()
             ):
                 req_nls = hook.requested_neighbor_lists()
+                if len(req_nls) == 0:
+                    continue
                 if len(req_nls) > 1:
                     raise ValueError(
                         "Hook has multiple requested neighbor lists, can't determine which"
-                        "one to use for atom_pair targets."
+                        "  one to use for atom_pair targets."
                     )
                 if nl is not None:
                     raise ValueError(
                         "Multiple hooks have atom_pair targets, can't determine which"
-                        "one to take the neighbor list from."
+                        " one to take the neighbor list from."
                     )
                 nl = req_nls[0]
         return nl

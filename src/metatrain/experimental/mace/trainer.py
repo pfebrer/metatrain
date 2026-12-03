@@ -34,7 +34,7 @@ from metatrain.utils.data import (
 from metatrain.utils.data.atomic_basis_helpers import (
     densify_atomic_basis_dataset_info,
     get_prepare_atomic_basis_targets_transform,
-    couple_and_densify_atomic_basis_dataset_info
+    densify_atomic_basis_dataset_info
 )
 from metatrain.utils.distributed.distributed_data_parallel import (
     DistributedDataParallel,
@@ -164,13 +164,13 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
     def setup(
         self, model_hypers: ModelHypers, dataset_info: DatasetInfo
     ) -> MetatrainModel[MetaMACE]:
-        dense_dataset_info = couple_and_densify_atomic_basis_dataset_info(dataset_info)
-
         from metatrain.utils.extenders import setup_extenders
 
         extenders, model_targets = setup_extenders(
-            dense_dataset_info, self.hypers["extenders"]
+            dataset_info, self.hypers["extenders"]
         )
+
+        dense_dataset_info = densify_atomic_basis_dataset_info(dataset_info)
 
         core_dataset_info = DatasetInfo(
             length_unit=dense_dataset_info.length_unit,
@@ -178,6 +178,8 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             targets=model_targets,
             extra_data=dense_dataset_info.extra_data,
         )
+
+        core_dataset_info = densify_atomic_basis_dataset_info(core_dataset_info)
 
         model = MetaMACE(hypers=model_hypers, dataset_info=core_dataset_info)
 

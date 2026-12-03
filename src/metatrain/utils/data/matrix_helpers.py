@@ -52,6 +52,7 @@ def get_atomic_basis(layouts: Union[TensorMap, List[TensorMap]]) -> AtomicBasis:
     if not isinstance(layouts, list):
         layouts = [layouts]
     shells: Dict[int, set] = {}
+    shells2: Dict[int, set] = {}
     for layout in layouts:
         names = layout.keys.names
         if "atom_type" in names:
@@ -67,14 +68,26 @@ def get_atomic_basis(layouts: Union[TensorMap, List[TensorMap]]) -> AtomicBasis:
             z1, z2 = (int(key[name]) for name in type_names)
             for l1, l2, _, n1, n2 in _shell_pairs(key.values, names, block):
                 shells.setdefault(z1, set()).update((l1, n) for n in n1.tolist())
-                shells.setdefault(z2, set()).update((l2, n) for n in n2.tolist())
-    return {z: sorted(s) for z, s in sorted(shells.items())}
+                shells2.setdefault(z2, set()).update((l2, n) for n in n2.tolist())
+    return {z: sorted(s) for z, s in sorted(shells.items())}, {z: sorted(s) for z, s in sorted(shells2.items())}
 
 
+def _get_shell_offsets_and_sizes(basis: AtomicBasis) -> Tuple[Dict[int, Dict[Tuple[int, int], int]], torch.Tensor]:
+    shell_offsets: Dict[int, Dict[Tuple[int, int], int]] = {}
+    sizes = torch.zeros(max(basis) + 1, dtype=torch.long)
+    for z, shells in basis.items():
+        offset, table = 0, {}
+        for ell, n in shells:
+            table[(ell, n)] = offset
+            offset += 2 * ell + 1
+        shell_offsets[z] = table
+        sizes[z] = offset
+
+    return shell_offsets, sizes
 def blocks_to_matrix(
     tensors: Union[TensorMap, List[TensorMap]],
     systems: List[System],
-    basis: AtomicBasis,
+    basis: Union[AtomicBasis, tuple[AtomicBasis, AtomicBasis]],
     system_ids: Optional[torch.Tensor] = None,
 ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
     """
@@ -114,31 +127,40 @@ def blocks_to_matrix(
     device = tensors[0].block(0).values.device
     dtype = tensors[0].block(0).values.dtype
 
+    if isinstance(basis, dict):
+        basis_rows = basis
+        basis_cols = basis
+    else:
+        basis_rows, basis_cols = basis
+
     # orbitals: the first orbital of every shell of every type, and of every atom of
     # the batch in its structure
-    shell_offsets: Dict[int, Dict[Tuple[int, int], int]] = {}
-    sizes = torch.zeros(max(basis) + 1, dtype=torch.long)
-    for z, shells in basis.items():
-        offset, table = 0, {}
-        for ell, n in shells:
-            table[(ell, n)] = offset
-            offset += 2 * ell + 1
-        shell_offsets[z] = table
-        sizes[z] = offset
+    shell_offsets_rows, sizes_rows = _get_shell_offsets_and_sizes(basis_rows)
+    shell_offsets_cols, sizes_cols = _get_shell_offsets_and_sizes(basis_cols)
+
     types = torch.cat([s.types for s in systems]).to(device=device, dtype=torch.long)
-    missing = sorted(set(types.tolist()) - set(basis))
+    missing = sorted(set(types.tolist()) - set(basis_rows))
     if missing:
-        raise ValueError(f"atomic types {missing} are not in the atomic basis")
+        raise ValueError(f"atomic types {missing} are not in the atomic basis of the rows")
+    missing = sorted(set(types.tolist()) - set(basis_cols))
+    if missing:
+        raise ValueError(f"atomic types {missing} are not in the atomic basis of the columns")
     n_atoms = torch.tensor([len(s) for s in systems], device=device)
     atom_start = torch.cumsum(n_atoms, 0) - n_atoms
     frame_of_atom = torch.repeat_interleave(
         torch.arange(len(systems), device=device), n_atoms
     )
-    atom_sizes = sizes.to(device)[types]
-    cumulative = torch.cumsum(atom_sizes, 0) - atom_sizes
-    orbital_start = cumulative - cumulative[atom_start][frame_of_atom]
-    n_orbitals = torch.zeros(len(systems), dtype=torch.long, device=device).index_add(
-        0, frame_of_atom, atom_sizes
+    atom_sizes_rows = sizes_rows.to(device)[types]
+    atom_sizes_cols = sizes_cols.to(device)[types]
+    cumulative_rows = torch.cumsum(atom_sizes_rows, 0) - atom_sizes_rows
+    cumulative_cols = torch.cumsum(atom_sizes_cols, 0) - atom_sizes_cols
+    orbital_start_rows = cumulative_rows - cumulative_rows[atom_start][frame_of_atom]
+    orbital_start_cols = cumulative_cols - cumulative_cols[atom_start][frame_of_atom]
+    n_orbitals_rows = torch.zeros(len(systems), dtype=torch.long, device=device).index_add(
+        0, frame_of_atom, atom_sizes_rows
+    )
+    n_orbitals_cols = torch.zeros(len(systems), dtype=torch.long, device=device).index_add(
+        0, frame_of_atom, atom_sizes_cols
     )
 
     if system_ids is None:
@@ -182,7 +204,7 @@ def blocks_to_matrix(
         0, code_frames, torch.ones_like(code_frames)
     )
     first_code = torch.cumsum(n_shifts, 0) - n_shifts
-    matrix_sizes = n_shifts * n_orbitals**2
+    matrix_sizes = n_shifts * n_orbitals_rows * n_orbitals_cols
     matrix_start = torch.cumsum(matrix_sizes, 0) - matrix_sizes
     pair_codes = [pair_code(s[1], s[2], s[3]) for s in samples]
     pairs = torch.unique(torch.cat(pair_codes))
@@ -211,7 +233,7 @@ def blocks_to_matrix(
     indices: List[torch.Tensor] = []
     values_out: List[torch.Tensor] = []
     for (z1, z2), entries in groups.items():
-        n1, n2 = int(sizes[z1]), int(sizes[z2])
+        n1, n2 = int(sizes_rows[z1]), int(sizes_cols[z2])
         first_codes = entries[0][4]
         same = all(
             len(e[4]) == len(first_codes) and bool(torch.equal(e[4], first_codes))
@@ -223,7 +245,7 @@ def blocks_to_matrix(
         blocks = torch.zeros((len(union), n1 * n2), dtype=dtype, device=device)
         for key, names, block, rows, selected in entries:
             columns, uncoupling = _uncoupling_map(
-                key, names, block, shell_offsets, z1, z2, device, dtype
+                key, names, block, shell_offsets_rows, shell_offsets_cols, z1, z2, device, dtype
             )
             if len(columns) == 0:
                 continue
@@ -244,24 +266,26 @@ def blocks_to_matrix(
             - base
         )
         frame = frame_of_atom[i]
-        n_f = n_orbitals[frame]
+        n_f_rows = n_orbitals_rows[frame]
+        n_f_cols = n_orbitals_cols[frame]
         here = torch.searchsorted(codes, frame * width**3 + shift_code(shift))
         there = torch.searchsorted(codes, frame * width**3 + shift_code(-shift))
-        start = (matrix_start[frame] + (here - first_code[frame]) * n_f**2)[
+        start = (matrix_start[frame] + (here - first_code[frame]) * n_f_rows*n_f_cols)[
             :, None, None
         ]
-        start_t = (matrix_start[frame] + (there - first_code[frame]) * n_f**2)[
+        start_t = (matrix_start[frame] + (there - first_code[frame]) * n_f_rows*n_f_cols)[
             :, None, None
         ]
-        i0 = orbital_start[i][:, None, None]
-        j0 = orbital_start[j][:, None, None]
-        n_f = n_f[:, None, None]
+        i0 = orbital_start_rows[i][:, None, None]
+        j0 = orbital_start_cols[j][:, None, None]
+        n_f_rows = n_f_rows[:, None, None]
+        n_f_cols = n_f_cols[:, None, None]
         a = torch.arange(n1, device=device)[:, None]
         b = torch.arange(n2, device=device)[None, :]
-        indices.append((start + (i0 + a) * n_f + j0 + b).reshape(-1))
+        indices.append((start + (i0 + a) * n_f_cols + j0 + b).reshape(-1))
         values_out.append(blocks.reshape(-1))
         mirror = ~torch.isin(pair_code(j, i, -shift), pairs)
-        indices.append((start_t + (j0 + b) * n_f + i0 + a)[mirror].reshape(-1))
+        indices.append((start_t + (j0 + b) * n_f_rows + i0 + a)[mirror].reshape(-1))
         values_out.append(blocks.reshape(-1, n1, n2)[mirror].reshape(-1))
 
     # in place on a tensor without history: no copy, and the backward is a gather
@@ -270,9 +294,9 @@ def blocks_to_matrix(
 
     result = []
     for f in range(len(systems)):
-        size, r_f = int(n_orbitals[f]), int(n_shifts[f])
+        size_r, size_c, r_f = int(n_orbitals_rows[f]), int(n_orbitals_cols[f]), int(n_shifts[f])
         o_f, c_f = int(matrix_start[f]), int(first_code[f])
-        matrices = out[o_f : o_f + r_f * size * size].reshape(r_f, size, size)
+        matrices = out[o_f : o_f + r_f * size_r * size_c].reshape(r_f, size_r, size_c)
         result.append((code_shifts[c_f : c_f + r_f], matrices))
     return result
 
@@ -332,7 +356,8 @@ def _uncoupling_map(
     key: Labels,
     key_names: List[str],
     block: TensorBlock,
-    shell_offsets: Dict[int, Dict[Tuple[int, int], int]],
+    shell_offsets_rows: Dict[int, Dict[Tuple[int, int], int]],
+    shell_offsets_cols: Dict[int, Dict[Tuple[int, int], int]],
     z1: int,
     z2: int,
     device: torch.device,
@@ -348,7 +373,8 @@ def _uncoupling_map(
     :param key: the block's key.
     :param key_names: the names of the keys.
     :param block: the block.
-    :param shell_offsets: the first orbital of every shell of every type.
+    :param shell_offsets_rows: the first orbital of every shell of every type in the rows.
+    :param shell_offsets_cols: the first orbital of every shell of every type in the columns.
     :param z1: the type of the first atom.
     :param z2: the type of the second atom.
     :param device: the device of the map.
@@ -364,14 +390,14 @@ def _uncoupling_map(
         tuple(map(tuple, properties.values.tolist())),
         z1,
         z2,
-        tuple(sorted(shell_offsets[z1].items())),
-        tuple(sorted(shell_offsets[z2].items())),
+        tuple(sorted(shell_offsets_rows[z1].items())),
+        tuple(sorted(shell_offsets_cols[z2].items())),
         str(device),
         dtype,
     )
     if signature in _UNCOUPLING_MAPS:
         return _UNCOUPLING_MAPS[signature]
-    t1, t2 = shell_offsets[z1], shell_offsets[z2]
+    t1, t2 = shell_offsets_rows[z1], shell_offsets_cols[z2]
     n1 = sum(2 * ell + 1 for ell, _ in t1)
     n2 = sum(2 * ell + 1 for ell, _ in t2)
     n_properties = len(properties)

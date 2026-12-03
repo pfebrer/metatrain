@@ -21,6 +21,7 @@ from .documentation import Hypers
 from .utils.edge_embeddings import RadialEmbeddingBlock
 from .utils.edge_operations import MACEEdgeState
 from .utils.structures import get_edge_vectors_and_lengths
+from ..helpers import UnavailableOutputError
 
 
 class Graph2Mat(ExtenderInterface[Hypers]):
@@ -69,6 +70,11 @@ class Graph2Mat(ExtenderInterface[Hypers]):
         operations = []
         targets = dataset_info.targets
         for out_name in out_names:
+            if out_name not in targets:
+                raise UnavailableOutputError(
+                    f"IntensiveGap extender requested output {out_name} but it is not "
+                    f"available in the dataset info"
+                )
             target = targets[out_name]
 
             self.out_targets[out_name] = target
