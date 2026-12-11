@@ -45,6 +45,7 @@ class Graph2MatCalculator:
         atoms: Union[ase.Atoms, list[ase.Atoms]],
         properties: Optional[list[str]] = None,
         out_format: Optional[str] = None,
+        gradients: bool = False,
     ) -> dict[str, torch.Tensor]:
 
         self.model = self.model.to(torch.float32)
@@ -65,7 +66,9 @@ class Graph2MatCalculator:
             ],
         )
 
+        single_atoms = False
         if isinstance(atoms, ase.Atoms):
+            single_atoms = True
             atoms = [atoms]
         
         systems = systems_to_torch(atoms)
@@ -84,11 +87,14 @@ class Graph2MatCalculator:
             systems, batch_targets, batch_extra_data, dtype=torch.float32, device="cpu"
         )
 
+        for system in systems:
+            system.positions.requires_grad_(gradients)
+
         out = self.model(systems, outputs=targets)
 
         out = self._convert_output(systems, out, out_format=out_format)
 
-        if isinstance(atoms, ase.Atoms):
+        if single_atoms:
             out = {k: v[0] for k, v in out.items()}
         
         return out
@@ -109,15 +115,20 @@ class Graph2MatCalculator:
                     self.atomic_basis[matrix_name],
                 )
 
+                # matrices = [
+                #     torch.concatenate([*ms], dim=-1) for (shifts, ms) in matrices
+                # ]
+
                 matrices = [
-                    torch.concatenate([*ms], dim=-1) for (shifts, ms) in matrices
+                    torch.concatenate([*ms], dim=0) for (shifts, ms) in matrices
                 ]
 
                 if out_format == "numpy":
                     matrices = [m.detach().cpu().numpy() for m in matrices]
 
-                # Only one atoms
-                results[matrix_name] = matrices[0]
+                results[matrix_name] = matrices
+
+        results["systems"] = systems
             
         return results
 

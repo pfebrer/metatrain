@@ -66,6 +66,7 @@ def match_layout(
     # If both tensormaps are atom-pair, check whether they contain single-direction
     # or bidirectional edges, and possibly convert tmap1 to match tmap2.
     if is_atom_pair_tmap1:
+
         if tmap1_isdense:
             is_single_dir_tmap1 = torch.all(
                 tmap1.block(0).samples.column("first_atom")
@@ -87,7 +88,14 @@ def match_layout(
                 <= tmap2.keys.column("second_atom_type")
             )
 
-        if is_single_dir_tmap1 and not is_single_dir_tmap2:
+        periodic = False
+        for col in ["cell_shift_a", "cell_shift_b", "cell_shift_c"]:
+            if not (tmap1.block(0).samples.column(col) == 0).all():
+                periodic = True
+
+        if periodic:
+            pass
+        elif is_single_dir_tmap1 and not is_single_dir_tmap2:
             tmap1 = get_bidirectional_edges(tmap1)
         elif not is_single_dir_tmap1 and is_single_dir_tmap2:
             tmap1 = get_single_direction_edges(tmap1)
